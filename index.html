@@ -1,0 +1,512 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Black Abyss Photo Gallery</title>
+    <!-- Three.js and MediaPipe CDNs -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+    
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: sans-serif; }
+        #canvas-container { width: 100vw; height: 100vh; }
+        
+        #webcam-container {
+            position: fixed;
+            bottom: 10px;
+            left: 10px;
+            width: 200px;
+            height: 150px;
+            background: #111;
+            border: 2px solid #333;
+            border-radius: 8px;
+            overflow: hidden;
+            z-index: 100;
+        }
+        #input-video { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+        #guide-canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; transform: scaleX(-1); }
+
+        #ui-overlay {
+            position: fixed;
+            top: 20px;
+            right: 20px;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            z-index: 101;
+        }
+
+        .btn {
+            background: rgba(255, 255, 255, 0.1);
+            border: 1px solid rgba(255, 255, 255, 0.3);
+            color: white;
+            padding: 10px 20px;
+            border-radius: 5px;
+            cursor: pointer;
+            backdrop-filter: blur(5px);
+            transition: 0.3s;
+        }
+        .btn:hover { background: rgba(255, 255, 255, 0.2); }
+
+        #upload-input { display: none; }
+
+        #gesture-status {
+            position: fixed;
+            top: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            padding: 10px 20px;
+            background: rgba(0, 0, 0, 0.5);
+            border-radius: 20px;
+            color: white;
+            font-weight: bold;
+            pointer-events: none;
+            z-index: 102;
+        }
+
+        #selection-menu {
+            position: fixed;
+            display: none;
+            background: rgba(30, 30, 30, 0.9);
+            border: 1px solid #555;
+            padding: 10px;
+            border-radius: 5px;
+            color: white;
+            z-index: 200;
+        }
+        #selection-menu button {
+            display: block;
+            width: 100%;
+            background: none;
+            border: none;
+            color: white;
+            padding: 8px 12px;
+            text-align: left;
+            cursor: pointer;
+        }
+        #selection-menu button:hover { background: #444; }
+
+        .loading {
+            position: fixed;
+            top: 0; left: 0; width: 100%; height: 100%;
+            background: black;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: white;
+            z-index: 1000;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="loading-screen" class="loading">Loading Environment & AI...</div>
+
+    <div id="canvas-container"></div>
+
+    <div id="webcam-container">
+        <video id="input-video"></video>
+        <canvas id="guide-canvas"></canvas>
+    </div>
+
+    <div id="ui-overlay">
+        <label for="upload-input" class="btn">Upload Photos</label>
+        <input type="file" id="upload-input" multiple accept="image/*">
+        <button id="reset-cam" class="btn">Reset Camera</button>
+    </div>
+
+    <div id="gesture-status">Neutral</div>
+
+    <div id="selection-menu">
+        <button id="btn-move">Move Around</button>
+        <button id="btn-delete" style="color: #ff5555;">Delete</button>
+        <button id="btn-cancel">Cancel</button>
+    </div>
+
+    <script>
+        // --- DATA PERSISTENCE (IndexedDB) ---
+        const DB_NAME = 'AbyssGalleryDB';
+        const STORE_NAME = 'photos';
+        let db;
+
+        async function initDB() {
+            return new Promise((resolve, reject) => {
+                const request = indexedDB.open(DB_NAME, 1);
+                request.onupgradeneeded = (e) => {
+                    db = e.target.result;
+                    db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+                };
+                request.onsuccess = (e) => {
+                    db = e.target.result;
+                    resolve();
+                };
+                request.onerror = reject;
+            });
+        }
+
+        async function savePhoto(photo) {
+            const tx = db.transaction(STORE_NAME, 'readwrite');
+            tx.objectStore(STORE_NAME).put(photo);
+        }
+
+        async function deletePhoto(id) {
+            const tx = db.transaction(STORE_NAME, 'readwrite');
+            tx.objectStore(STORE_NAME).delete(id);
+        }
+
+        async function getAllPhotos() {
+            return new Promise((resolve) => {
+                const tx = db.transaction(STORE_NAME, 'readonly');
+                const request = tx.objectStore(STORE_NAME).getAll();
+                request.onsuccess = () => resolve(request.result);
+            });
+        }
+
+        // --- THREE.JS SETUP ---
+        let scene, camera, renderer, raycaster, mouse;
+        const photoMeshes = [];
+        let selectedObject = null;
+        let isDraggingObject = false;
+
+        function initThree() {
+            scene = new THREE.Scene();
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.z = 5;
+
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            document.getElementById('canvas-container').appendChild(renderer.domElement);
+
+            const ambientLight = new THREE.AmbientLight(0xffffff, 0.8);
+            scene.add(ambientLight);
+
+            raycaster = new THREE.Raycaster();
+            mouse = new THREE.Vector2();
+
+            window.addEventListener('resize', () => {
+                camera.aspect = window.innerWidth / window.innerHeight;
+                camera.updateProjectionMatrix();
+                renderer.setSize(window.innerWidth, window.innerHeight);
+            });
+
+            // Interaction
+            window.addEventListener('mousedown', onMouseDown);
+            window.addEventListener('mousemove', onMouseMove);
+            window.addEventListener('mouseup', onMouseUp);
+        }
+
+        function createPhotoMesh(data, id, pos = {x: 0, y: 0, z: 0}) {
+            console.log(`Creating mesh for photo ${id}...`);
+            const loader = new THREE.TextureLoader();
+            
+            loader.load(data, 
+                (texture) => {
+                    console.log(`Texture loaded for ${id}. Size: ${texture.image.width}x${texture.image.height}`);
+                    const aspect = texture.image.width / texture.image.height;
+                    
+                    const material = new THREE.MeshBasicMaterial({ 
+                        map: texture, 
+                        side: THREE.DoubleSide,
+                        transparent: true,
+                        alphaTest: 0.1
+                    });
+                    
+                    const geometry = new THREE.PlaneGeometry(aspect, 1);
+                    const mesh = new THREE.Mesh(geometry, material);
+                    
+                    mesh.position.set(pos.x, pos.y, pos.z);
+                    mesh.userData.id = id;
+                    
+                    scene.add(mesh);
+                    photoMeshes.push(mesh);
+                    console.log(`Mesh added to scene at`, pos);
+                },
+                undefined,
+                (err) => {
+                    console.error(`Error loading texture for ${id}:`, err);
+                }
+            );
+        }
+
+        // --- GESTURE CONTROLS ---
+        const videoElement = document.getElementById('input-video');
+        const canvasElement = document.getElementById('guide-canvas');
+        const canvasCtx = canvasElement.getContext('2d');
+        const gestureStatus = document.getElementById('gesture-status');
+
+        let lastHandPos = null;
+        let currentGesture = 'Neutral';
+
+        function onResults(results) {
+            if (canvasElement.width !== videoElement.videoWidth) {
+                canvasElement.width = videoElement.videoWidth;
+                canvasElement.height = videoElement.videoHeight;
+            }
+
+            canvasCtx.save();
+            canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+            
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const landmarks = results.multiHandLandmarks[0];
+                drawConnectors(canvasCtx, landmarks, HAND_CONNECTIONS, {color: '#00FF00', lineWidth: 5});
+                drawLandmarks(canvasCtx, landmarks, {color: '#FF0000', lineWidth: 2});
+
+                processGesture(landmarks);
+            } else {
+                currentGesture = 'Neutral';
+                gestureStatus.innerText = 'Neutral';
+                lastHandPos = null;
+            }
+            canvasCtx.restore();
+        }
+
+        function processGesture(landmarks) {
+            const wrist = landmarks[0];
+            const thumbTip = landmarks[4];
+            const indexTip = landmarks[8];
+            const middleTip = landmarks[12];
+            const ringTip = landmarks[16];
+            const pinkyTip = landmarks[20];
+
+            const dist = (p1, p2) => Math.sqrt((p1.x-p2.x)**2 + (p1.y-p2.y)**2);
+            
+            // Check if fingers are folded (fist)
+            const indexFolded = dist(indexTip, wrist) < 0.22;
+            const middleFolded = dist(middleTip, wrist) < 0.22;
+            const ringFolded = dist(ringTip, wrist) < 0.22;
+
+            const isFist = indexFolded && middleFolded && ringFolded;
+            
+            // Pointing logic: index extended, others folded
+            const indexExtended = dist(indexTip, wrist) > 0.3;
+            const othersFolded = middleFolded && ringFolded;
+
+            if (isFist) {
+                currentGesture = 'Fist';
+                gestureStatus.innerText = 'Panning (Fist)';
+                handlePan(indexTip);
+            } else if (indexExtended && othersFolded) {
+                // Use MCP joint (index base) for direction reference
+                const indexMCP = landmarks[5];
+                if (indexTip.y < indexMCP.y - 0.05) {
+                    currentGesture = 'PointUp';
+                    gestureStatus.innerText = 'Zooming In (Point Up)';
+                    camera.position.z -= 0.15;
+                } else if (indexTip.y > indexMCP.y + 0.05) {
+                    currentGesture = 'PointDown';
+                    gestureStatus.innerText = 'Zooming Out (Point Down)';
+                    camera.position.z += 0.15;
+                } else {
+                    currentGesture = 'Neutral';
+                    gestureStatus.innerText = 'Neutral';
+                }
+                lastHandPos = null;
+            } else {
+                currentGesture = 'Neutral';
+                gestureStatus.innerText = 'Neutral';
+                lastHandPos = null;
+            }
+            
+            camera.position.z = Math.max(1, Math.min(camera.position.z, 50));
+        }
+
+        function handlePan(pos) {
+            if (!lastHandPos) {
+                lastHandPos = { x: pos.x, y: pos.y, z: pos.z };
+                return;
+            }
+
+            // Sensitivity based on zoom level
+            const sensitivityTranslation = camera.position.z * 1.5;
+            
+            // Mirror Adjustment: In a mirrored webcam, physical Right is screen Left (X decreases)
+            // Hand Right (X decreases) -> Pictures Right (Camera X decreases)
+            const dx = (pos.x - lastHandPos.x) * sensitivityTranslation;
+            const dy = (pos.y - lastHandPos.y) * sensitivityTranslation;
+            const dz = (pos.z - lastHandPos.z) * 10; // Z sensitivity
+
+            // Pictures follow hand:
+            // Hand moves Left (pos.x increases) -> Camera moves Right (pos.x increases) -> Pictures move Left
+            // Hand moves Right (pos.x decreases) -> Camera moves Left (pos.x decreases) -> Pictures move Right
+            camera.position.x += dx;
+            camera.position.y += dy;
+            camera.position.z += dz;
+
+            // Subtle 3D Tilt: Camera looks slightly towards the movement
+            camera.rotation.y = -camera.position.x * 0.05;
+            camera.rotation.x = camera.position.y * 0.05;
+
+            lastHandPos = { x: pos.x, y: pos.y, z: pos.z };
+        }
+
+        // --- INTERACTION LOGIC ---
+        const selectionMenu = document.getElementById('selection-menu');
+
+        function onMouseDown(event) {
+            if (isDraggingObject) return;
+            if (event.target.closest('#ui-overlay') || event.target.closest('#selection-menu')) return;
+
+            mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+            mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+
+            raycaster.setFromCamera(mouse, camera);
+            const intersects = raycaster.intersectObjects(photoMeshes);
+
+            if (intersects.length > 0) {
+                selectedObject = intersects[0].object;
+                showMenu(event.clientX, event.clientY);
+            } else {
+                selectionMenu.style.display = 'none';
+            }
+        }
+
+        function onMouseMove(event) {
+            if (isDraggingObject && selectedObject) {
+                mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+                mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+                
+                raycaster.setFromCamera(mouse, camera);
+                
+                // Move on a plane parallel to camera at object's depth
+                const normal = new THREE.Vector3(0, 0, 1).applyQuaternion(camera.quaternion);
+                const plane = new THREE.Plane(normal, -selectedObject.position.dot(normal));
+                
+                const intersectPoint = new THREE.Vector3();
+                if (raycaster.ray.intersectPlane(plane, intersectPoint)) {
+                    selectedObject.position.copy(intersectPoint);
+                }
+            }
+        }
+
+        function onMouseUp() {
+            if (isDraggingObject && selectedObject) {
+                isDraggingObject = false;
+                const photoData = {
+                    id: selectedObject.userData.id,
+                    data: selectedObject.material.map.image.src,
+                    pos: { 
+                        x: selectedObject.position.x, 
+                        y: selectedObject.position.y, 
+                        z: selectedObject.position.z 
+                    }
+                };
+                savePhoto(photoData);
+                console.log(`Saved new position for ${selectedObject.userData.id}`);
+            }
+        }
+
+        function showMenu(x, y) {
+            selectionMenu.style.left = `${x}px`;
+            selectionMenu.style.top = `${y}px`;
+            selectionMenu.style.display = 'block';
+        }
+
+        document.getElementById('btn-move').onclick = () => {
+            isDraggingObject = true;
+            selectionMenu.style.display = 'none';
+        };
+
+        document.getElementById('btn-delete').onclick = async () => {
+            if (selectedObject) {
+                await deletePhoto(selectedObject.userData.id);
+                scene.remove(selectedObject);
+                const index = photoMeshes.indexOf(selectedObject);
+                if (index > -1) photoMeshes.splice(index, 1);
+                selectedObject = null;
+            }
+            selectionMenu.style.display = 'none';
+        };
+
+        document.getElementById('btn-cancel').onclick = () => {
+            selectionMenu.style.display = 'none';
+        };
+
+        // --- FILE UPLOAD ---
+        document.getElementById('upload-input').onchange = (e) => {
+            const files = e.target.files;
+            if (!files.length) return;
+
+            console.log(`Uploading ${files.length} files...`);
+            Array.from(files).forEach(file => {
+                const reader = new FileReader();
+                reader.onload = async (event) => {
+                    const data = event.target.result;
+                    const id = 'photo_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5);
+                    
+                    const pos = { 
+                        x: camera.position.x + (Math.random() - 0.5) * 5, 
+                        y: camera.position.y + (Math.random() - 0.5) * 5, 
+                        z: (Math.random() - 0.5) * 2 
+                    };
+                    
+                    createPhotoMesh(data, id, pos);
+                    await savePhoto({ id, data, pos });
+                };
+                reader.readAsDataURL(file);
+            });
+            e.target.value = '';
+        };
+
+        document.getElementById('reset-cam').onclick = () => {
+            camera.position.set(0, 0, 5);
+            camera.rotation.set(0, 0, 0);
+        };
+
+        // --- INITIALIZATION ---
+        async function start() {
+            try {
+                console.log("Initializing App...");
+                await initDB();
+                initThree();
+
+                const photos = await getAllPhotos();
+                console.log(`Loaded ${photos.length} photos from IndexedDB`);
+                photos.forEach(p => createPhotoMesh(p.data, p.id, p.pos));
+
+                const hands = new Hands({
+                    locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+                });
+
+                hands.setOptions({
+                    maxNumHands: 1,
+                    modelComplexity: 1,
+                    minDetectionConfidence: 0.45,
+                    minTrackingConfidence: 0.45
+                });
+
+                hands.onResults(onResults);
+
+                const cameraHelper = new Camera(videoElement, {
+                    onFrame: async () => {
+                        await hands.send({image: videoElement});
+                    },
+                    width: 640,
+                    height: 480
+                });
+
+                cameraHelper.start().catch(err => {
+                    console.warn("Camera failed to start:", err);
+                    document.getElementById('gesture-status').innerText = "Camera Error - Gesture Disabled";
+                }).finally(() => {
+                    document.getElementById('loading-screen').style.display = 'none';
+                });
+
+                animate();
+            } catch (err) {
+                console.error("Initialization failed:", err);
+                document.getElementById('loading-screen').innerText = "Critical Error: " + err.message;
+            }
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            renderer.render(scene, camera);
+        }
+
+        start();
+    </script>
+</body>
+</html>
